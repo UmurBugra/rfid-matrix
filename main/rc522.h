@@ -16,13 +16,19 @@ typedef struct {
     gpio_num_t mosi;
     gpio_num_t sck;
     gpio_num_t rst;   // tüm okuyucularda ortak RST hattı
-    int clock_hz;     // RC522 en fazla 10 MHz; uzun kablolarda 1 MHz önerilir
+    int clock_hz;     // RC522 en fazla 10 MHz
 } rc522_bus_config_t;
 
 typedef struct {
     spi_device_handle_t spi;
     gpio_num_t cs;    // bu okuyucunun "SDA" pini (yazılımla sürülür)
 } rc522_t;
+
+typedef struct {
+    uint8_t uid[RC522_UID_MAX];
+    uint8_t uid_len;  // 4, 7 veya 10 (NTAG213 / Ultralight: 7)
+    uint8_t sak;
+} rc522_tag_t;
 
 // SPI hattını başlatır, tüm SDA pinlerini HIGH yapar ve okuyucuları donanımsal
 // olarak resetler. readers[] dizisini doldurur.
@@ -39,7 +45,7 @@ uint8_t rc522_version(rc522_t *dev);
 
 void rc522_antenna(rc522_t *dev, bool on);
 
-// Alandaki kartın UID'sini okur (4, 7 veya 10 bayt).
-// Kart yoksa ESP_ERR_NOT_FOUND döner. sak NULL olabilir.
-esp_err_t rc522_read_uid(rc522_t *dev, uint8_t uid[RC522_UID_MAX],
-                         uint8_t *uid_len, uint8_t *sak);
+// Okuyucunun alanındaki tüm tagları okur (çakışma çözümlemeli).
+// Okunan her tag HALT durumuna alınır; tekrar okumak için anteni kapatıp açın.
+// Okunan tag sayısını döner (0..max).
+int rc522_scan(rc522_t *dev, rc522_tag_t *tags, int max);

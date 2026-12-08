@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yelek Tag Haritası</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #667085; --line: #e3e6eb;
+    --accent: #2563eb; --accent-text: #ffffff; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
+    --tag: #2563eb; --tag-weak: #d97706; --grid: #eef0f3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --panel: #1b2029; --text: #e6e9ef; --muted: #98a2b3; --line: #2b323d;
+      --accent: #4f8cff; --accent-text: #0b1020; --ok: #22c55e; --warn: #f59e0b; --bad: #f87171;
+      --tag: #4f8cff; --tag-weak: #f59e0b; --grid: #20262f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; margin-right: auto; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); display: inline-block; margin-right: 6px; }
+  .dot.on { background: var(--ok); }
+  main { display: grid; grid-template-columns: 300px 1fr; gap: 16px; padding: 16px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 16px; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  button { font: inherit; padding: 7px 12px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  label { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--muted); }
+  input, select { font: inherit; padding: 5px 7px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); width: 120px; }
+  .corners { display: grid; grid-template-columns: repeat(3, 64px); gap: 6px; margin-bottom: 10px; }
+  .corners select { width: 64px; text-align: center; }
+  .readers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .reader { border: 1px solid var(--line); border-radius: 8px; padding: 6px; min-height: 64px; min-width: 0; overflow: hidden; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .reader b { font-family: system-ui, sans-serif; font-size: 12px; display: block; margin-bottom: 4px; }
+  .reader.active { border-color: var(--accent); }
+  .reader.off { opacity: .5; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; }
+  .stats div { display: flex; justify-content: space-between; }
+  .stats span:last-child { font-weight: 600; font-variant-numeric: tabular-nums; }
+  #mapWrap { position: relative; height: calc(100vh - 140px); min-height: 420px; padding: 0; overflow: hidden; }
+  #map { width: 100%; height: 100%; display: block; }
+  #mapTools { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; }
+  #tip { position: absolute; pointer-events: none; background: var(--text); color: var(--bg); padding: 5px 8px; border-radius: 6px; font-size: 12px; display: none; white-space: nowrap; }
+  #summary { color: var(--muted); }
+  #summary .warn { color: var(--warn); }
+  #log { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); max-height: 140px; overflow: auto; white-space: pre-wrap; }
+  #devOut { font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.35; margin: 8px 0 0; height: 320px; overflow: auto; white-space: pre; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td, th { padding: 3px 6px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { color: var(--muted); font-weight: 500; }
+  td.mono { font-family: ui-monospace, Consolas, monospace; }
+  details summary { cursor: pointer; color: var(--muted); }
+  .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Yelek Tag Haritası</h1>
+  <span><span id="connDot" class="dot"></span><span id="connText">Bağlı değil</span></span>
+  <span style="color:var(--muted)">Alınan satır: <b id="stLines">0</b></span>
+  <button id="btnConnect" class="primary">ESP32'ye bağlan</button>
+</header>
+
+<main>
+  <div>
+    <section>
+      <h2>Tarama</h2>
+      <div class="row">
+        <button id="btnStart" class="primary" disabled>Taramayı başlat</button>
+        <button id="btnStop" disabled>Taramayı bitir</button>
+      </div>
+      <div class="stats">
+        <div><span>Süre</span><span id="stTime">0 sn</span></div>
+        <div><span>Tur</span><span id="stFrames">0</span></div>
+        <div><span>Bulunan tag</span><span id="stTags">0</span></div>
+        <div><span>Tur/sn</span><span id="stRate">–</span></div>
+      </div>
+      <p class="hint">Tarayıcıyı yelek üzerinde yavaşça (≈1–2 cm/sn) kaydırın. Her bölgeden en az bir kez, mümkünse farklı yönlerden geçin. Döndürmek serbest.</p>
+    </section>
+
+    <section>
+      <h2>Okuyucular (canlı)</h2>
+      <div class="readers" id="readers"></div>
+    </section>
+
+    <section>
+      <h2>Tarayıcı ayarları</h2>
+      <div style="color:var(--muted);margin-bottom:6px">Okuyucu düzeni (üstten bakınca)</div>
+      <div class="corners" id="layoutGrid"></div>
+      <p class="hint" id="layoutWarn" style="color:var(--warn);display:none">Her okuyucu numarası bir kez seçilmeli.</p>
+      <details>
+        <summary>Gelişmiş</summary>
+        <div style="margin-top:8px">
+          <label>Yatay okuyucu aralığı <input id="spX" type="number" step="0.1" value="2"></label>
+          <label>Dikey okuyucu aralığı <input id="spY" type="number" step="0.1" value="2"></label>
+          <p class="hint">Sadece okuyucuların yatay/dikey aralıkları birbirinden farklıysa değiştirin (oranları önemli, birimi değil).</p>
+        </div>
+      </details>
+    </section>
+
+    <section>
+      <h2>Dosya</h2>
+      <div class="row">
+        <button id="btnSave" disabled>Haritayı kaydet</button>
+        <button id="btnLoad">Harita aç</button>
+        <input id="fileIn" type="file" accept=".json,application/json" hidden>
+      </div>
+      <div class="row">
+        <button id="btnDemo">Demo (simülasyon)</button>
+      </div>
+      <div id="log"></div>
+    </section>
+  </div>
+
+  <div>
+    <section id="mapWrap">
+      <canvas id="map"></canvas>
+      <div id="mapTools">
+        <button id="rotL" title="Sola döndür">⟲ 15°</button>
+        <button id="rotR" title="Sağa döndür">⟳ 15°</button>
+        <button id="rot0" title="Sıfırla">Sıfırla</button>
+      </div>
+      <div id="tip"></div>
+    </section>
+    <section>
+      <div id="summary">Henüz harita yok. ESP32'ye bağlanıp taramayı başlatın ya da Demo ile deneyin.</div>
+      <details style="margin-top:10px">
+        <summary>Tag listesi</summary>
+        <table><thead><tr><th>No</th><th>UID</th><th>Satır</th><th>Sütun</th><th>Okuma</th></tr></thead><tbody id="tagTable"></tbody></table>
+      </details>
+    </section>
+    <section>
+      <h2>Kart üstü harita (monitör komutları)</h2>
+      <div class="row">
+        <button id="devPrint" disabled title="Monitördeki h tuşu">Haritayı yaz</button>
+        <button id="devLock" disabled title="Monitördeki k tuşu">Referans olarak kilitle</button>
+        <button id="devReset" disabled title="Monitördeki s tuşu">Kart haritasını sıfırla</button>
+        <button id="devClear">Ekranı temizle</button>
+      </div>
+      <p class="hint">Kartın kendi hesapladığı "sağında / altında" haritası. Bir bölgeyi dikkatle tarayın, doğru görününce kilitleyin; kilitli taglar sonraki okumalarda oynamaz. Yukarıdaki çizim bundan bağımsızdır.</p>
+      <pre id="devOut"></pre>
+    </section>
+  </div>
+</main>
+
+<script src="mapper.js"></script>
+<script src="sim.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -37,9 +37,11 @@
 
 // --- ISO 14443A kart komutları ---
 #define PICC_REQA         0x26
+#define PICC_HLTA         0x50
 
-// Kart cevap zaman aşımı: 25 us tik x 200 = 5 ms
-#define TIMER_RELOAD      200
+// Kart cevap zaman aşımı: 25 us tik x 40 = 1 ms
+// (REQA/SELECT cevapları ~0.1 ms içinde gelir)
+#define TIMER_RELOAD      40
 
 static void spi_xfer(rc522_t *d, spi_transaction_t *t)
 {
@@ -103,9 +105,14 @@ static esp_err_t calc_crc(rc522_t *d, const uint8_t *data, uint8_t len, uint8_t 
 
 // Karta veri gönderir ve cevabı alır.
 // rx_len: girişte tampon boyutu, çıkışta alınan bayt sayısı.
+// tx_last_bits: son baytın gönderilecek bit sayısı (0 = tam bayt).
+// rx_align: alınan ilk bitin rx[0] içindeki konumu (anticollision için);
+//           rx[0]'ın alt rx_align biti korunur.
+// Çakışma olursa veri yine okunur ve ESP_ERR_INVALID_STATE döner.
 static esp_err_t transceive(rc522_t *d, const uint8_t *tx, uint8_t tx_len,
                             uint8_t *rx, uint8_t *rx_len,
-                            uint8_t tx_last_bits, uint8_t *rx_valid_bits)
+                            uint8_t tx_last_bits, uint8_t rx_align,
+                            uint8_t *rx_valid_bits)
 {
     reg_write(d, REG_COMMAND, CMD_IDLE);
     reg_write(d, REG_COM_IRQ, 0x7F);      // tüm IRQ bayraklarını temizle
@@ -113,7 +120,7 @@ static esp_err_t transceive(rc522_t *d, const uint8_t *tx, uint8_t tx_len,
     for (uint8_t i = 0; i < tx_len; i++) {
         reg_write(d, REG_FIFO_DATA, tx[i]);
     }
-    reg_write(d, REG_BIT_FRAMING, tx_last_bits & 0x07);
+    reg_write(d, REG_BIT_FRAMING, (uint8_t)((rx_align << 4) | (tx_last_bits & 0x07)));
     reg_write(d, REG_COMMAND, CMD_TRANSCEIVE);
     reg_set_bits(d, REG_BIT_FRAMING, 0x80);   // StartSend
 
@@ -143,14 +150,20 @@ static esp_err_t transceive(rc522_t *d, const uint8_t *tx, uint8_t tx_len,
         }
         *rx_len = n;
         for (uint8_t i = 0; i < n; i++) {
-            rx[i] = reg_read(d, REG_FIFO_DATA);
+            uint8_t v = reg_read(d, REG_FIFO_DATA);
+            if (i == 0 && rx_align) {
+                uint8_t mask = (uint8_t)(0xFF << rx_align);
+                rx[0] = (rx[0] & ~mask) | (v & mask);
+            } else {
+                rx[i] = v;
+            }
         }
         if (rx_valid_bits) {
             *rx_valid_bits = reg_read(d, REG_CONTROL) & 0x07;
         }
     }
 
-    if (err & 0x08) {                 // CollErr: alanda birden fazla kart
+    if (err & 0x08) {                 // CollErr: alanda birden fazla tag
         return ESP_ERR_INVALID_STATE;
     }
     return ESP_OK;
@@ -253,55 +266,72 @@ void rc522_antenna(rc522_t *dev, bool on)
     }
 }
 
-esp_err_t rc522_read_uid(rc522_t *d, uint8_t uid[RC522_UID_MAX],
-                         uint8_t *uid_len, uint8_t *sak_out)
+// REQA'ya cevap vermiş taglardan birini seçer (bit bazlı çakışma çözümlemeli).
+// Çakışan bitte '1' dalı seçilir; diğer tag bir sonraki turda okunur.
+static esp_err_t select_one(rc522_t *d, rc522_tag_t *tag)
 {
-    // 1) REQA: alanda kart var mı?
-    reg_clear_bits(d, REG_COLL, 0x80);
-    uint8_t cmd = PICC_REQA;
-    uint8_t atqa[2];
-    uint8_t n = sizeof(atqa);
-    uint8_t valid_bits = 0;
-    esp_err_t e = transceive(d, &cmd, 1, atqa, &n, 7, &valid_bits);
-    if (e != ESP_OK) {
-        return e;
-    }
-    if (n != 2 || valid_bits != 0) {
-        return ESP_FAIL;
-    }
-
-    // 2) Anticollision + SELECT, her cascade seviyesi için
     static const uint8_t sel_cmd[3] = { 0x93, 0x95, 0x97 };
     uint8_t len = 0;
 
     for (int level = 0; level < 3; level++) {
-        uint8_t buf[9];
-        uint8_t resp[5];
-
+        // buf: [SEL][NVB][UID0..UID3][BCC][CRC_L][CRC_H]
+        uint8_t buf[9] = { 0 };
         buf[0] = sel_cmd[level];
-        buf[1] = 0x20;
-        n = sizeof(resp);
-        e = transceive(d, buf, 2, resp, &n, 0, NULL);
-        if (e != ESP_OK) {
-            return e;
-        }
-        if (n != 5) {
-            return ESP_FAIL;
-        }
-        if ((resp[0] ^ resp[1] ^ resp[2] ^ resp[3]) != resp[4]) {
-            return ESP_ERR_INVALID_CRC;   // BCC hatası
+        int known = 0;            // bu seviyede bilinen UID bit sayısı
+        bool bcc_received = false;
+
+        for (int guard = 0; known < 32; guard++) {
+            if (guard > 32) {
+                return ESP_FAIL;
+            }
+            uint8_t tx_last = known % 8;
+            uint8_t idx = 2 + known / 8;
+            buf[1] = (uint8_t)((idx << 4) | tx_last);   // NVB
+            uint8_t tx_len = idx + (tx_last ? 1 : 0);
+            uint8_t n = 7 - idx;                        // kalan UID baytları + BCC
+
+            esp_err_t e = transceive(d, buf, tx_len, &buf[idx], &n,
+                                     tx_last, tx_last, NULL);
+            if (e == ESP_ERR_INVALID_STATE) {
+                uint8_t coll = reg_read(d, REG_COLL);
+                if (coll & 0x20) {                      // CollPosNotValid
+                    return ESP_FAIL;
+                }
+                int pos = coll & 0x1F;
+                if (pos == 0) {
+                    pos = 32;
+                }
+                if (pos <= known) {
+                    return ESP_FAIL;
+                }
+                known = pos;
+                buf[2 + (known - 1) / 8] |= (uint8_t)(1 << ((known - 1) % 8));
+            } else if (e != ESP_OK) {
+                return e;
+            } else {
+                if (n != 7 - idx) {
+                    return ESP_FAIL;
+                }
+                known = 32;
+                bcc_received = true;
+            }
         }
 
+        uint8_t bcc = buf[2] ^ buf[3] ^ buf[4] ^ buf[5];
+        if (bcc_received && buf[6] != bcc) {
+            return ESP_ERR_INVALID_CRC;
+        }
+        buf[6] = bcc;
+
+        // SELECT
         buf[1] = 0x70;
-        memcpy(&buf[2], resp, 5);
-        e = calc_crc(d, buf, 7, &buf[7]);
+        esp_err_t e = calc_crc(d, buf, 7, &buf[7]);
         if (e != ESP_OK) {
             return e;
         }
-
         uint8_t sak[3];
-        n = sizeof(sak);
-        e = transceive(d, buf, 9, sak, &n, 0, NULL);
+        uint8_t n = sizeof(sak);
+        e = transceive(d, buf, 9, sak, &n, 0, 0, NULL);
         if (e != ESP_OK) {
             return e;
         }
@@ -318,18 +348,63 @@ esp_err_t rc522_read_uid(rc522_t *d, uint8_t uid[RC522_UID_MAX],
         }
 
         if (sak[0] & 0x04) {
-            // UID devam ediyor: resp[0] = 0x88 cascade etiketi, kalan 3 bayt UID
-            memcpy(&uid[len], &resp[1], 3);
+            // UID devam ediyor: buf[2] = 0x88 cascade etiketi, kalan 3 bayt UID
+            memcpy(&tag->uid[len], &buf[3], 3);
             len += 3;
         } else {
-            memcpy(&uid[len], resp, 4);
+            memcpy(&tag->uid[len], &buf[2], 4);
             len += 4;
-            *uid_len = len;
-            if (sak_out) {
-                *sak_out = sak[0];
-            }
+            tag->uid_len = len;
+            tag->sak = sak[0];
             return ESP_OK;
         }
     }
     return ESP_FAIL;
+}
+
+static void halt(rc522_t *d)
+{
+    uint8_t buf[4] = { PICC_HLTA, 0x00 };
+    if (calc_crc(d, buf, 2, &buf[2]) == ESP_OK) {
+        // Tag HLTA'ya cevap vermez; zaman aşımı beklenen sonuçtur.
+        transceive(d, buf, sizeof(buf), NULL, NULL, 0, 0, NULL);
+    }
+}
+
+int rc522_scan(rc522_t *d, rc522_tag_t *tags, int max)
+{
+    int count = 0;
+    reg_clear_bits(d, REG_COLL, 0x80);    // çakışmadan sonraki bitler 0 okunsun
+
+    for (int attempt = 0; attempt < max + 2 && count < max; attempt++) {
+        uint8_t cmd = PICC_REQA;
+        uint8_t atqa[2];
+        uint8_t n = sizeof(atqa);
+        esp_err_t e = transceive(d, &cmd, 1, atqa, &n, 7, 0, NULL);
+        if (e == ESP_ERR_NOT_FOUND || e == ESP_ERR_TIMEOUT) {
+            break;                         // alanda (uyanık) tag kalmadı
+        }
+        // ESP_ERR_INVALID_STATE = ATQA çakışması (birden fazla tag), normal durum
+        if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+            continue;                      // diğer hatalarda tekrar dene
+        }
+
+        rc522_tag_t t;
+        if (select_one(d, &t) != ESP_OK) {
+            continue;
+        }
+
+        bool dup = false;
+        for (int i = 0; i < count; i++) {
+            if (tags[i].uid_len == t.uid_len && memcmp(tags[i].uid, t.uid, t.uid_len) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            tags[count++] = t;
+        }
+        halt(d);                           // bu tag susar, sıradaki cevap verir
+    }
+    return count;
 }

@@ -1,7 +1,7 @@
 {
     "version":            "1.2",
     "project_name":       "rfid_yelek",
-    "project_version":    "1",
+    "project_version":    "830d4ad-dirty",
     "project_path":       "D:/dev/RFID-YELEK",
     "idf_path":           "C:/esp/v5.5.2/esp-idf",
     "build_dir":          "D:/dev/RFID-YELEK/build",
@@ -1225,7 +1225,7 @@
             "managed_reqs": [],
             "managed_priv_reqs": [],
             "file": "D:/dev/RFID-YELEK/build/esp-idf/main/libmain.a",
-            "sources": [ "D:/dev/RFID-YELEK/main/main.c", "D:/dev/RFID-YELEK/main/rc522.c" ],
+            "sources": [ "D:/dev/RFID-YELEK/main/tagmap.c", "D:/dev/RFID-YELEK/main/main.c", "D:/dev/RFID-YELEK/main/rc522.c" ],
             "include_dirs": [ "." ]
         },
         "mbedtls": {
