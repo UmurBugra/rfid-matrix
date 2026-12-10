@@ -7,7 +7,15 @@
 #define MAX_FRAME_OBS  48      // bir turdaki en fazla (okuyucu, tag) gözlemi
 #define GAIN_CAP       30      // konum ortalamasında bir tagın en fazla "hafızası" (tur)
 #define SAME_SPOT      0.35f   // bundan yakın iki tag "aynı yerde" sayılır (okuyucu aralığı)
-#define MIN_CELL       0.4f    // ızgara hücresi okuyucu aralığının bu kadarından küçük olamaz
+#define MIN_CELL       0.3f    // ızgara hücresi okuyucu aralığının bu kadarından küçük olamaz
+
+// Otomatik sabitleme (referans kilitlendikten sonra): aday tagın konumu, yeri
+// sabit taglardan bulunan turlardaki ölçümlerden biriktirilir.
+#define FIX_SAMPLES    8       // bir aday için saklanan son ölçüm sayısı
+#define FIX_MIN        6       // sabitlemek için gereken en az ölçüm
+#define FIX_AGREE      5       // bunlardan kaçı birbirini tutmalı
+#define FIX_TOL        0.8f    // "tutuyor": ortancaya bu kadar yakın (okuyucu aralığı)
+#define REJECT_DIST    0.8f    // sabit taglar turda bundan fazla çelişiyorsa tur atılır
 
 typedef struct {
     uint8_t uid[TAGMAP_UID_MAX];
@@ -18,6 +26,7 @@ typedef struct {
     uint16_t obs;        // toplam okuma (farklı tur) sayısı
     int16_t row, col;    // ızgaradaki yeri (1 tabanlı), layout_island doldurur
     bool fixed;          // referans haritada: konumu ve hücresi artık değişmez
+    uint8_t scnt, spos;  // aday ölçümleri: sayısı ve halkadaki sıradaki yer
     int16_t cx, cy;      // referans ızgaradaki (kilitlenmiş) hücresi
     float x, y;          // konum tahmini (x sağa, y aşağı)
     float fx, fy;        // bu turdaki konum tahminlerinin toplamı (geçici)
@@ -41,6 +50,7 @@ static bool s_locked;
 static uint16_t s_base_island;
 static float s_base_cell_x, s_base_cell_y, s_base_ph_x, s_base_ph_y;
 static float s_last_cell_x, s_last_cell_y, s_last_ph_x, s_last_ph_y;   // son layout_island
+static float s_sx[TAGMAP_MAX_TAGS][FIX_SAMPLES], s_sy[TAGMAP_MAX_TAGS][FIX_SAMPLES];   // aday ölçümleri
 
 static const uint8_t (*s_cells)[2];
 static int s_readers, s_cols, s_rows;
@@ -187,6 +197,82 @@ static void print_relation(int ti)
     }
 }
 
+static float median_of(const float *v, int n)
+{
+    float a[FIX_SAMPLES];
+    memcpy(a, v, sizeof(float) * n);
+    for (int i = 1; i < n; i++) {
+        float x = a[i];
+        int j = i - 1;
+        for (; j >= 0 && a[j] > x; j--) {
+            a[j + 1] = a[j];
+        }
+        a[j + 1] = x;
+    }
+    return a[n / 2];
+}
+
+// Sabitlenen tagı kilitli ızgarada en yakın boş hücreye oturtur
+static void assign_fixed_cell(tag_t *t)
+{
+    float gx = (t->x - s_base_ph_x) / s_base_cell_x, gy = (t->y - s_base_ph_y) / s_base_cell_y;
+    int rx = (int)lroundf(gx), ry = (int)lroundf(gy);
+    bool found = false;
+    float bd = 0;
+    for (int ring = 0; !found || ring <= 2; ring++) {
+        for (int yy = ry - ring; yy <= ry + ring; yy++) {
+            for (int xx = rx - ring; xx <= rx + ring; xx++) {
+                int ax = xx > rx ? xx - rx : rx - xx, ay = yy > ry ? yy - ry : ry - yy;
+                if ((ax > ay ? ax : ay) != ring) {
+                    continue;
+                }
+                bool used = false;
+                for (int j = 0; j < s_count && !used; j++) {
+                    used = s_tags[j].fixed && s_tags[j].cx == xx && s_tags[j].cy == yy;
+                }
+                float d = (xx - gx) * (xx - gx) + (yy - gy) * (yy - gy);
+                if (!used && (!found || d < bd)) {
+                    found = true;
+                    bd = d;
+                    t->cx = (int16_t)xx;
+                    t->cy = (int16_t)yy;
+                }
+            }
+        }
+    }
+    t->fixed = true;
+}
+
+// Adaya güvenilir bir ölçüm ekler; konumunu tutarlı ölçümlerin ortalaması yapar.
+// Yeterince tutarlı ölçüm biriktiyse tagı sabitler ve true döner.
+static bool add_sample(int ti, float ex, float ey)
+{
+    tag_t *t = &s_tags[ti];
+    s_sx[ti][t->spos] = ex;
+    s_sy[ti][t->spos] = ey;
+    t->spos = (uint8_t)((t->spos + 1) % FIX_SAMPLES);
+    if (t->scnt < FIX_SAMPLES) {
+        t->scnt++;
+    }
+    float mx = median_of(s_sx[ti], t->scnt), my = median_of(s_sy[ti], t->scnt);
+    float ax = 0, ay = 0;
+    int agree = 0;
+    for (int k = 0; k < t->scnt; k++) {
+        if (fabsf(s_sx[ti][k] - mx) <= FIX_TOL && fabsf(s_sy[ti][k] - my) <= FIX_TOL) {
+            ax += s_sx[ti][k];
+            ay += s_sy[ti][k];
+            agree++;
+        }
+    }
+    t->x = ax / agree;                 // ortancanın kendisi her zaman tutar: agree >= 1
+    t->y = ay / agree;
+    if (t->scnt >= FIX_MIN && agree >= FIX_AGREE) {
+        assign_fixed_cell(t);
+        return true;
+    }
+    return false;
+}
+
 bool tagmap_frame(const tagmap_obs_t *obs, int n)
 {
     // 1) UID'leri tag numarasına çevir
@@ -294,10 +380,23 @@ bool tagmap_frame(const tagmap_obs_t *obs, int n)
         ty /= best_cnt;
     }
 
+    // Yeri sabit taglardan bulunan tur "güvenilir"dir; ama sabit taglar kendi
+    // aralarında çelişiyorsa (tarayıcı dönmüş ya da yanlış okuyucu okumuş) atılır.
+    bool trusted = only_fixed, reject = false;
+    for (int i = 0; i < cn && only_fixed; i++) {
+        const tag_t *t = &s_tags[s_cur[i].tag];
+        if (s_cur[i].tag < first_new && t->island == anchor && t->fixed) {
+            float dx = tx + s_cells[s_cur[i].reader][0] - t->x, dy = ty + s_cells[s_cur[i].reader][1] - t->y;
+            if (fabsf(dx) > REJECT_DIST || fabsf(dy) > REJECT_DIST) {
+                reject = true;
+            }
+        }
+    }
+
     // 4) Aynı turda başka parçadan tag varsa o parçayı kaydırıp çapaya kat
     int16_t merged[4];
     int merged_n = 0;
-    for (int i = 0; i < cn; i++) {
+    for (int i = 0; i < cn && !reject; i++) {
         if (s_cur[i].tag >= first_new || s_tags[s_cur[i].tag].island == anchor) {
             continue;
         }
@@ -326,7 +425,12 @@ bool tagmap_frame(const tagmap_obs_t *obs, int n)
         }
     }
 
-    // 5) Her tagın bu turdaki konum tahmini = tarayıcı konumu + okuyucunun yeri
+    // 5) Her tagın bu turdaki konum tahmini = tarayıcı konumu + okuyucunun yeri.
+    //    Referans kilitliyken: güvenilir turda aday ölçüm biriktirir ve yeterince
+    //    tutarlıysa kendiliğinden sabitlenir; güvenilir olmayan turda yalnızca
+    //    henüz hiç ölçümü olmayan adayın geçici konumu güncellenir.
+    int16_t fixed_now[8];
+    int fixed_n = 0;
     for (int i = 0; i < cn; i++) {
         tag_t *t = &s_tags[s_cur[i].tag];
         t->fx += tx + s_cells[s_cur[i].reader][0];
@@ -339,12 +443,20 @@ bool tagmap_frame(const tagmap_obs_t *obs, int n)
             continue;                  // birden fazla okuyucu gördüyse zaten işlendi
         }
         float ex = t->fx / t->fcnt, ey = t->fy / t->fcnt;
-        if (s_cur[i].tag >= first_new) {
+        bool is_new = s_cur[i].tag >= first_new;
+        if (is_new) {
             t->x = ex;
             t->y = ey;
             t->island = anchor;
             t->n = 1;
-        } else if (!t->fixed) {
+        }
+        if (t->fixed || (reject && !is_new) || t->island != anchor) {
+            // sabit tag oynamaz; atılan tur adayları etkilemez
+        } else if (trusted && !reject) {
+            if (add_sample(s_cur[i].tag, ex, ey) && fixed_n < 8) {
+                fixed_now[fixed_n++] = s_cur[i].tag;
+            }
+        } else if (!is_new && t->scnt == 0) {
             float gain = 1.0f / ((t->n < GAIN_CAP ? t->n : GAIN_CAP) + 1);
             t->x += gain * (ex - t->x);
             t->y += gain * (ey - t->y);
@@ -386,6 +498,10 @@ bool tagmap_frame(const tagmap_obs_t *obs, int n)
     for (int m = 0; m < merged_n; m++) {
         printf("  * Ayri parcalar birlesti: ");
         print_relation(merged[m]);
+    }
+    for (int m = 0; m < fixed_n; m++) {
+        printf("  = Sabitlendi ");
+        print_relation(fixed_now[m]);
     }
     return true;
 }
@@ -516,14 +632,14 @@ static void layout_island(uint16_t id, int *rows, int *cols)
             s_dx[k++] = s_dx[i];
         }
     }
-    float cell_x = quantile(s_dx, k, 0.5f);
+    float cell_x = quantile(s_dx, k, 0.25f);
     k = 0;
     for (int i = 0; i < ny; i++) {
         if (s_dy[i] > 0.4f * typical) {
             s_dy[k++] = s_dy[i];
         }
     }
-    float cell_y = quantile(s_dy, k, 0.5f);
+    float cell_y = quantile(s_dy, k, 0.25f);
     if (cell_x <= 0) {
         cell_x = typical;
     }
@@ -703,7 +819,7 @@ static void print_island(uint16_t id, int rows, int cols)
         print_neighbor("sag", t, 0, 1);
         print_neighbor("ust", t, -1, 0);
         print_neighbor("alt", t, 1, 0);
-        printf(" | %u okuma%s\n", (unsigned)t->obs, t->fixed ? " | sabit" : "");
+        printf(" | %u okuma%s\n", (unsigned)t->obs, t->fixed ? " | sabit" : (s_locked ? " | aday" : ""));
     }
 }
 
@@ -765,7 +881,8 @@ void tagmap_print(bool force)
         for (int i = 0; i < s_count; i++) {
             nf += s_tags[i].fixed;
         }
-        printf("Referans harita kilitli: %d sabit tag (yerleri degismez).\n", nf);
+        printf("Referans kilitli: %d sabit tag (yerleri degismez), %d aday (olcum birikince kendiliginden sabitlenir).\n",
+               nf, s_count - nf);
     }
     printf("Yon: haritanin ustu = tarayicinin ust kenari. Satir 1 en ust, sutun 1 en sol.\n");
     for (int k = 0; k < ni; k++) {

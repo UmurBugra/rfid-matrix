@@ -36,7 +36,8 @@
   .corners { display: grid; grid-template-columns: repeat(3, 64px); gap: 6px; margin-bottom: 10px; }
   .corners select { width: 64px; text-align: center; }
   .readers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-  .reader { border: 1px solid var(--line); border-radius: 8px; padding: 6px; min-height: 64px; min-width: 0; overflow: hidden; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .reader { border: 1px solid var(--line); border-radius: 8px; padding: 6px; min-height: 64px; min-width: 0; overflow: hidden; font-family: ui-monospace, Consolas, monospace; font-size: 11px; word-break: break-all; line-height: 1.25; user-select: text; }
+  .reader .tagno { color: var(--accent); font-weight: 600; }
   .reader b { font-family: system-ui, sans-serif; font-size: 12px; display: block; margin-bottom: 4px; }
   .reader.active { border-color: var(--accent); }
   .reader.off { opacity: .5; }
@@ -97,9 +98,11 @@
       <details>
         <summary>Gelişmiş</summary>
         <div style="margin-top:8px">
-          <label>Yatay okuyucu aralığı <input id="spX" type="number" step="0.1" value="2"></label>
-          <label>Dikey okuyucu aralığı <input id="spY" type="number" step="0.1" value="2"></label>
-          <p class="hint">Sadece okuyucuların yatay/dikey aralıkları birbirinden farklıysa değiştirin (oranları önemli, birimi değil).</p>
+          <label>Yatay okuyucu aralığı (mm) <input id="spX" type="number" step="0.1" value="45"></label>
+          <label>Dikey okuyucu aralığı (mm) <input id="spY" type="number" step="0.1" value="51"></label>
+          <p class="hint">Tarayıcı kartındaki okuyucu merkezleri arası mesafe (tag_scanner kartı: 45 / 51 mm).</p>
+          <label>Tag aralığı (mm) <input id="tagPitch" type="number" step="0.5" min="0" value="32"></label>
+          <p class="hint">Yan yana iki tagın merkezleri arası mesafe (birbirine değen taglarda tag çapı). Petek dizilimde kullanılır; 0 yazılırsa veriden tahmin edilir.</p>
         </div>
       </details>
     </section>
@@ -125,6 +128,10 @@
         <button id="rotL" title="Sola döndür">⟲ 15°</button>
         <button id="rotR" title="Sağa döndür">⟳ 15°</button>
         <button id="rot0" title="Sıfırla">Sıfırla</button>
+        <select id="gridMode" title="Tagların dizilişi">
+          <option value="hex">Petek dizilim</option>
+          <option value="rect">Dikdörtgen ızgara</option>
+        </select>
       </div>
       <div id="tip"></div>
     </section>

@@ -43,8 +43,10 @@ void tagmap_print(bool force);
 
 // Referans haritayı kilitler: ana parçadaki tagların konumu ve ızgara hücresi
 // sabitlenir. Sonraki turlarda tarayıcının yeri bu taglara göre bulunur ve
-// yeni taglar onlara göre yerleşir; sabit taglar artık oynamaz. Tekrar
-// çağrılırsa o ana kadar eklenen taglar da sabitlenir. tagmap_reset kilidi açar.
+// yeni taglar "aday" olur: yeri sabit taglardan bulunan turlarda ölçüm
+// biriktirir, ölçümler tutarlıysa kendiliğinden sabitlenir (tekrar kilitlemek
+// gerekmez). Tekrar çağrılırsa o anki adaylar da elle sabitlenir.
+// tagmap_reset kilidi açar.
 void tagmap_lock(void);
 
 int tagmap_count(void);

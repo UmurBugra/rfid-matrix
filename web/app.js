@@ -115,8 +115,8 @@ function framesMatchLayout() {
 }
 
 function settings() {
-  const sx = Number($('spX').value) || 2;
-  const sy = Number($('spY').value) || 2;
+  const sx = Number($('spX').value) || 45;
+  const sy = Number($('spY').value) || 51;
   // Okuma mesafesi kullanıcıdan istenmez; algoritma için okuyucu aralığının yarısı yeterli
   return { layout, sx, sy, readRadius: 0.5 * Math.min(sx, sy), offsets: Mapper.readerOffsets(layout, sx, sy) };
 }
@@ -130,6 +130,17 @@ function log(msg) {
 // ---------------------------------------------------------------------
 // Canlı okuyucu kutuları
 // ---------------------------------------------------------------------
+
+// Tam UID gösterilir: aynı seriden taglarda UID'nin sonu aynıdır, ayırt eden baytlar baştadır.
+// Tag haritadaysa harita numarası da yazılır.
+function uidLabel(u) {
+  const m = state.map;
+  if (m && m.tags && (!state.noOf || state.noOf.map !== m)) {
+    state.noOf = { map: m, no: new Map(m.tags.map((t) => [t.uid, t.no])) };
+  }
+  const no = m && state.noOf ? state.noOf.no.get(u) : undefined;
+  return (no !== undefined ? `<span class="tagno">#${no}</span> ` : '') + u;
+}
 
 function renderReaders(frame) {
   const cells = Mapper.layoutCells(layout);
@@ -153,7 +164,7 @@ function renderReaders(frame) {
     const list = frame ? frame.r[i] || [] : [];
     d.className = 'reader' + (list.length ? ' active' : '') + (ok ? '' : ' off');
     d.innerHTML = `<b>Okuyucu ${i + 1}${ok ? '' : ' (cevap yok)'}</b>` +
-      (list.length ? list.map((u) => u.slice(-8)).join('<br>') : '<span style="opacity:.5">—</span>');
+      (list.length ? list.map(uidLabel).join('<br>') : '<span style="opacity:.5">—</span>');
   }
 }
 buildLayoutUI();
@@ -382,7 +393,9 @@ function renderSummary() {
   const parts = [];
   parts.push(`<b>${m.tags.length}</b> tag haritalandı`);
   if (m.frames) parts.push(`${m.frames} farklı tur`);
-  if (state.grid) parts.push(`${state.grid.rows} satır × ${state.grid.cols} sütun`);
+  if (state.grid) parts.push(state.grid.hex
+    ? `${state.grid.rows} satır (petek, en uzun satır ${state.grid.cols} tag)`
+    : `${state.grid.rows} satır × ${state.grid.cols} sütun`);
   if (state.mapSource === 'demo') parts.push('(demo verisi)');
   let html = parts.join(' · ');
   html += '<br>Yön keyfi: haritayı yelekle aynı yöne getirmek için döndürme düğmelerini kullanın.';
@@ -422,28 +435,45 @@ function drawMap() {
     return;
   }
 
-  // Tagları üst üste binmeyen satır/sütun hücrelerine yerleştir
-  const grid = Mapper.toGrid(m.tags, state.angle);
+  // Tagları üst üste binmeyen hücrelere yerleştir: petek (yarım kaydırmalı satırlar) ya da dikdörtgen ızgara
+  const hex = $('gridMode').value === 'hex';
+  let grid;
+  if (hex) {
+    // Petek oturtma pahalı: harita ve açı değişmedikçe yeniden hesaplanmaz
+    const hc = state.hexCache;
+    // Tag aralığı biliniyorsa (mm) kafes onun çevresinde aranır; okuyucu aralığı mm girilmemişse otomatik
+    const pitch = settings().sx > 10 ? Number($('tagPitch').value) || 0 : 0;
+    if (hc && hc.map === m && hc.angle === state.angle && hc.pitch === pitch) grid = hc.grid;
+    else { grid = Mapper.toHex(m.tags, state.angle, { pitch }); state.hexCache = { map: m, angle: state.angle, pitch, grid }; }
+  } else {
+    grid = Mapper.toGrid(m.tags, state.angle);
+  }
   state.grid = grid;
   const pad = 36;
-  const cell = Math.min((W - 2 * pad) / grid.cols, (H - 2 * pad) / grid.rows, 56);
-  const ox = (W - grid.cols * cell) / 2;
-  const oy = (H - grid.rows * cell) / 2;
+  const ROW_H = hex ? 0.866 : 1;                       // petekte satırlar birbirine geçer
+  const wCells = hex ? grid.halfCols / 2 : grid.cols;  // yatay genişlik (hücre)
+  const cell = Math.min((W - 2 * pad) / wCells, (H - 2 * pad) / (grid.rows * ROW_H + (1 - ROW_H)), 56);
+  const ox = (W - wCells * cell) / 2;
+  const oy = (H - (grid.rows * ROW_H + (1 - ROW_H)) * cell) / 2;
+  const cellX = (t) => (hex ? ox + (t.hx / 2 + 0.5) * cell : ox + (t.col - 0.5) * cell);
+  const cellY = (t) => oy + ((t.row - 1) * ROW_H + 0.5) * cell;
 
-  // Hücre çizgileri
-  ctx.strokeStyle = cssVar('--grid');
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let i = 0; i <= grid.cols; i++) { ctx.moveTo(ox + i * cell, oy); ctx.lineTo(ox + i * cell, oy + grid.rows * cell); }
-  for (let i = 0; i <= grid.rows; i++) { ctx.moveTo(ox, oy + i * cell); ctx.lineTo(ox + grid.cols * cell, oy + i * cell); }
-  ctx.stroke();
+  // Hücre çizgileri (sadece dikdörtgen ızgarada)
+  if (!hex) {
+    ctx.strokeStyle = cssVar('--grid');
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i <= grid.cols; i++) { ctx.moveTo(ox + i * cell, oy); ctx.lineTo(ox + i * cell, oy + grid.rows * cell); }
+    for (let i = 0; i <= grid.rows; i++) { ctx.moveTo(ox, oy + i * cell); ctx.lineTo(ox + grid.cols * cell, oy + i * cell); }
+    ctx.stroke();
+  }
 
   const r = Math.max(3, cell * 0.42);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = `${Math.max(9, Math.min(r * 0.85, 14))}px system-ui, sans-serif`;
   for (const t of grid.cells) {
-    const x = ox + (t.col - 0.5) * cell, y = oy + (t.row - 0.5) * cell;
+    const x = cellX(t), y = cellY(t);
     state.screen.push([x, y, t]);
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
@@ -507,9 +537,9 @@ async function saveMap() {
     format: 'rfid-yelek-harita',
     version: 1,
     created: new Date().toISOString(),
-    scanner: { layout: s.layout, spacingX: s.sx, spacingY: s.sy, readRadius: s.readRadius },
+    scanner: { layout: s.layout, spacingX: s.sx, spacingY: s.sy, readRadius: s.readRadius, tagPitch: Number($('tagPitch').value) || 0 },
     summary: { tags: m.tags.length, components: m.components, rms: Number(m.rms.toFixed(3)) },
-    grid: state.grid ? { rows: state.grid.rows, cols: state.grid.cols } : null,
+    grid: state.grid ? { rows: state.grid.rows, cols: state.grid.cols, type: state.grid.hex ? 'petek' : 'dikdortgen' } : null,
     // row/col: ekrandaki ızgara (satır 1 = üst, sütun 1 = sol).
     // x, y: iç konum tahmini; harita yeniden döndürülürken kullanılır.
     tags: (state.grid ? state.grid.cells : m.tags).map((t) => ({
@@ -554,6 +584,7 @@ async function loadMap(file) {
       setLayout(toGridLayout(data.scanner.layout || '3412'));
       $('spX').value = data.scanner.spacingX ?? 2;
       $('spY').value = data.scanner.spacingY ?? 2;
+      if (data.scanner.tagPitch !== undefined) $('tagPitch').value = data.scanner.tagPitch;
     }
     state.angle = ((data.view && data.view.angleDeg) || 0) * Math.PI / 180;
     state.frames = data.frames || [];
@@ -566,6 +597,8 @@ async function loadMap(file) {
     renderSummary();
     $('btnSave').disabled = false;
     log(`Açıldı: ${file.name} (${data.tags.length} tag)`);
+    // Ham turlar kayıtlıysa haritayı güncel algoritmayla yeniden hesapla
+    if (framesMatchLayout()) compute(120, 'dosya');
   } catch (e) {
     log('Dosya açılamadı: ' + e.message);
   }
@@ -600,6 +633,8 @@ $('devReset').onclick = () => { if (confirm('Kart üstündeki harita (kilitli re
 $('devClear').onclick = () => { devLines.length = 0; $('devOut').textContent = ''; };
 $('rotL').onclick = () => { state.angle -= Math.PI / 12; drawMap(); renderSummary(); };
 $('rotR').onclick = () => { state.angle += Math.PI / 12; drawMap(); renderSummary(); };
+$('gridMode').onchange = () => { drawMap(); renderSummary(); };
+$('tagPitch').onchange = () => { drawMap(); renderSummary(); };
 $('rot0').onclick = () => { state.angle = 0; drawMap(); renderSummary(); };
 
 if ('serial' in navigator) {

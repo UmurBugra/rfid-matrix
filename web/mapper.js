@@ -350,6 +350,98 @@
     return { alpha: Math.sqrt(a2), sameN };
   }
 
+  /*
+   * Birlikte çözüm (son iyileştirme). refine() her okumayı "tag okuyucunun tam
+   * altında" sayar; taglar okuyucu aralığından sık dizildiğinde bu, haritayı
+   * şişirir ve az okunan tagları komşu satıra yapıştırır. Burada tag konumları
+   * ile her turun tarayıcı duruşu tek maliyet fonksiyonunda çözülür:
+   *   - okuma: tag, okuyucunun rho yarıçapı içindeyse serbest (hafif çekim),
+   *     dışına taşarsa karesel ceza;
+   *   - hareket: aynı kesitte art arda turlar arasında tarayıcı az yer değiştirir
+   *     (hız + ivme cezası).
+   * Ölçek, okuyucuların bilinen aralığından gelir. Adam ile iniş.
+   */
+  function jointRefine(frames, offsets, pos, poses0, rho, iters) {
+    const uids = [...pos.keys()];
+    const ix = new Map(uids.map((u, i) => [u, i]));
+    const nT = uids.length, nF = frames.length, nR = offsets.length;
+    const u = rho / 18;                       // birimden bağımsız ağırlıklar
+    const kIn = 0.05, kOut = 1, kVel = 0.02, kAcc = 0.05, thLr = 0.03;
+    const N = 2 * nT + 3 * nF, T0 = 2 * nT;
+    const x = new Float64Array(N);
+    uids.forEach((id, i) => { const p = pos.get(id); x[2 * i] = p[0]; x[2 * i + 1] = p[1]; });
+    const obs = frames.map((f) => {
+      const l = [];
+      f.r.forEach((lst, r) => lst.forEach((id) => { if (ix.has(id) && !(f.out && f.out.has(r + id))) l.push(r, ix.get(id)); }));
+      return l;
+    });
+    const wOf = frames.map((f) => Math.min(f.w || 1, 3));   // duran tarayıcı haritayı ezmesin
+    for (let k = 0; k < nF; k++) {
+      const th = poses0 && poses0[k] && isFinite(poses0[k]) ? poses0[k] : 0;
+      const c = Math.cos(th), s = Math.sin(th), l = obs[k];
+      let sx = 0, sy = 0;
+      for (let q = 0; q < l.length; q += 2) {
+        const o = offsets[l[q]];
+        sx += x[2 * l[q + 1]] - (c * o[0] - s * o[1]);
+        sy += x[2 * l[q + 1] + 1] - (s * o[0] + c * o[1]);
+      }
+      const n = l.length / 2 || 1;
+      x[T0 + 3 * k] = sx / n; x[T0 + 3 * k + 1] = sy / n; x[T0 + 3 * k + 2] = th;
+    }
+    const g = new Float64Array(N), m = new Float64Array(N), v = new Float64Array(N);
+    const rx = new Float64Array(nR), ry = new Float64Array(nR);
+    const grad = () => {
+      g.fill(0);
+      for (let k = 0; k < nF; k++) {
+        const b = T0 + 3 * k, tx = x[b], ty = x[b + 1], th = x[b + 2];
+        const c = Math.cos(th), s = Math.sin(th), w = wOf[k], l = obs[k];
+        for (let r = 0; r < nR; r++) {
+          rx[r] = c * offsets[r][0] - s * offsets[r][1];
+          ry[r] = s * offsets[r][0] + c * offsets[r][1];
+        }
+        for (let q = 0; q < l.length; q += 2) {
+          const r = l[q], i = l[q + 1];
+          const dx = x[2 * i] - rx[r] - tx, dy = x[2 * i + 1] - ry[r] - ty;
+          const d = Math.hypot(dx, dy) || 1e-9;
+          let f = 2 * kIn * d;
+          if (d > rho) f += 2 * kOut * (d - rho);
+          const fx = w * f * dx / d, fy = w * f * dy / d;
+          g[2 * i] += fx; g[2 * i + 1] += fy;
+          g[b] -= fx; g[b + 1] -= fy;
+          g[b + 2] -= -ry[r] * fx + rx[r] * fy;
+        }
+        if (k > 0 && frames[k - 1].segment === frames[k].segment) {
+          const a = b - 3;
+          for (let q = 0; q < 2; q++) { const d = x[b + q] - x[a + q]; g[b + q] += 2 * kVel * d; g[a + q] -= 2 * kVel * d; }
+          if (k > 1 && frames[k - 2].segment === frames[k].segment) {
+            const z = a - 3;
+            for (let q = 0; q < 2; q++) {
+              const d = x[b + q] - 2 * x[a + q] + x[z + q];
+              g[b + q] += 2 * kAcc * d; g[a + q] -= 4 * kAcc * d; g[z + q] += 2 * kAcc * d;
+            }
+          }
+        }
+      }
+    };
+    let b1 = 1, b2 = 1;
+    for (let it = 1; it <= iters; it++) {
+      grad();
+      const lr = 0.6 * u * (it < iters * 0.7 ? 1 : 0.3);
+      b1 *= 0.9; b2 *= 0.999;
+      for (let j = 0; j < N; j++) {
+        m[j] = 0.9 * m[j] + 0.1 * g[j];
+        v[j] = 0.999 * v[j] + 0.001 * g[j] * g[j];
+        const step = (m[j] / (1 - b1)) / (Math.sqrt(v[j] / (1 - b2)) + 1e-12);
+        const isTh = j >= T0 && (j - T0) % 3 === 2;
+        x[j] -= (isTh ? thLr * (it < iters * 0.7 ? 1 : 0.3) : lr) * step;
+      }
+    }
+    uids.forEach((id, i) => pos.set(id, [x[2 * i], x[2 * i + 1]]));
+    let cs = 0, sn = 0;
+    for (let k = 0; k < nF; k++) { cs += wOf[k] * Math.cos(x[T0 + 3 * k + 2]); sn += wOf[k] * Math.sin(x[T0 + 3 * k + 2]); }
+    return { meanTh: cs || sn ? Math.atan2(sn, cs) : 0 };
+  }
+
   // ---------------------------------------------------------------------
   // Ana fonksiyon
   // ---------------------------------------------------------------------
@@ -453,11 +545,8 @@
       for (const [u, p] of best.p) best.p.set(u, [p[0] / alpha, p[1] / alpha]);
       scales.push(alpha);
 
-      // Ortala ve tarayıcının ortalama duruşuna hizala: tarayıcının üst kenarı
+      // Tarayıcının ortalama duruşuna hizala: tarayıcının üst kenarı
       // (üstten bakınca üstteki okuyucular) haritada da yukarıda olur.
-      let mx = 0, my = 0;
-      for (const u of nodes) { const p = best.p.get(u); mx += p[0]; my += p[1]; }
-      mx /= nodes.length; my /= nodes.length;
       let cs = 0, sn = 0;
       for (let f = 0; f < res.poses.length; f++) {
         const P = res.poses[f];
@@ -465,8 +554,21 @@
         cs += best.frs[f].w * Math.cos(P.th);
         sn += best.frs[f].w * Math.sin(P.th);
       }
-      const rot = cs || sn ? -Math.atan2(sn, cs) : 0;
-      const c = Math.cos(rot), s = Math.sin(rot);
+      let rot = cs || sn ? -Math.atan2(sn, cs) : 0;
+      const turn = (ang) => {
+        const c = Math.cos(ang), s = Math.sin(ang);
+        for (const [u, p] of best.p) best.p.set(u, [c * p[0] - s * p[1], s * p[0] + c * p[1]]);
+      };
+      turn(rot);
+      if (opts.joint !== false && nodes.length >= 3) {
+        const th0 = res.poses.map((P) => (P ? P.th + rot : 0));
+        const jr = jointRefine(best.frs, offsets, best.p, th0, 0.8 * readRadius, Math.round(iterations * 20));
+        turn(-jr.meanTh);
+      }
+      let mx = 0, my = 0;
+      for (const u of nodes) { const p = best.p.get(u); mx += p[0]; my += p[1]; }
+      mx /= nodes.length; my /= nodes.length;
+      const c = 1, s = 0;
       let minX = Infinity, maxX = -Infinity;
       const local = new Map();
       for (const u of nodes) {
@@ -557,5 +659,251 @@
     return { cells, rows: ysU.length, cols: xsU.length };
   }
 
-  return { LAYOUTS, CORNERS, toGrid, gridDim, isGridLayout, isCornerLayout, layoutCells, readerOffsets, parseFrameLine, parseStatusLine, buildMap, _refine: refine, _prepareFrames: prepareFrames };
+  /*
+   * Petek (bal peteği) yerleşimi: yuvarlak taglar birbirine değecek şekilde
+   * dizildiğinde satırlar yarım tag kaydırmalıdır; dikdörtgen ızgara (toGrid)
+   * bu düzende satırları böler. Burada konumlara bir altıgen kafes oturtulur:
+   * tag aralığı, eğim ve satır yüksekliği taranır, her tag en yakın boş düğüme
+   * atanır. Her parça ayrı oturtulur, parçalar yan yana dizilir.
+   *   opts.pitch: tag çapı biliniyorsa (harita birimi) aralık onun ±%15'inde aranır.
+   * Dönüş: { cells: [{...tag, row, col, hx}], rows, cols, halfCols, hex: true, pitch }
+   *   row 1 = en üst; col = satır içindeki sıra; hx = yarım adım cinsinden yatay konum.
+   */
+  function hexFit(tags, P, opts) {
+    const n = tags.length;
+    if (n < 4) {
+      const o = P.map((p, i) => i).sort((a, b) => P[a][0] - P[b][0]);
+      const node = new Array(n);
+      o.forEach((i, k) => { node[i] = [0, k]; });
+      return { node, par: 0, a: 0 };
+    }
+    const nn = P.map((p, i) => {
+      let b = Infinity;
+      for (let j = 0; j < n; j++) if (j !== i) b = Math.min(b, Math.hypot(p[0] - P[j][0], p[1] - P[j][1]));
+      return b;
+    }).sort((a, b) => a - b);
+    const med = nn[Math.floor(n / 2)] || 1;
+    // Tek sıra (şerit): noktalar bir doğru üzerindeyse kafes aranmaz, doğru boyunca sıralanır
+    {
+      let mx = 0, my = 0;
+      for (const p of P) { mx += p[0]; my += p[1]; }
+      mx /= n; my /= n;
+      let sxx = 0, sxy = 0, syy = 0;
+      for (const p of P) { sxx += (p[0] - mx) ** 2; sxy += (p[0] - mx) * (p[1] - my); syy += (p[1] - my) ** 2; }
+      const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+      const c = Math.cos(ang), s = Math.sin(ang);
+      const minor = Math.sqrt(P.reduce((e, p) => e + (-s * (p[0] - mx) + c * (p[1] - my)) ** 2, 0) / n);
+      if (minor < 0.3 * med && Math.abs(ang) < Math.PI / 4) {
+        const o = P.map((p, i) => i).sort((a, b) => (c * P[a][0] + s * P[a][1]) - (c * P[b][0] + s * P[b][1]));
+        const node = new Array(n);
+        o.forEach((i, k) => { node[i] = [0, k]; });
+        return { node, par: 0, a: med };
+      }
+    }
+    const pitches = [];
+    if (opts.pitch > 0) for (let k = 0.85; k <= 1.151; k += 0.025) pitches.push(opts.pitch * k);
+    else for (let k = 0.8; k <= 2.6; k *= 1.04) pitches.push(med * k);
+    const squash = [0.85, 0.925, 1, 1.075, 1.15];
+    const TWO_PI = 2 * Math.PI;
+    const mod2 = (v) => ((v % 2) + 2) % 2;
+    const order = tags.map((t, i) => i).sort((a, b) => (tags[b].obs || 0) - (tags[a].obs || 0));
+    const Q = P.map(() => [0, 0]);
+    const rows = new Int32Array(n);
+
+    // Hızlı ön puan: düğümlere uzaklık (atama yok). Küçük aralıklar a² ile bölündüğü için kazanamaz.
+    const quick = (tilt, a, h) => {
+      const c = Math.cos(-tilt), s = Math.sin(-tilt);
+      let sc = 0, ss = 0;
+      for (let i = 0; i < n; i++) {
+        Q[i][0] = c * P[i][0] - s * P[i][1]; Q[i][1] = s * P[i][0] + c * P[i][1];
+        const ph = TWO_PI * Q[i][1] / h; sc += Math.cos(ph); ss += Math.sin(ph);
+      }
+      const oy = Math.atan2(ss, sc) / TWO_PI;
+      for (let i = 0; i < n; i++) rows[i] = Math.round(Q[i][1] / h - oy);
+      let best = null;
+      for (let par = 0; par < 2; par++) {
+        sc = 0; ss = 0;
+        for (let i = 0; i < n; i++) { const ph = TWO_PI * (Q[i][0] / a - 0.5 * mod2(rows[i] + par)); sc += Math.cos(ph); ss += Math.sin(ph); }
+        const ox = Math.atan2(ss, sc) / TWO_PI;
+        let e = 0;
+        for (let i = 0; i < n; i++) {
+          const gx = Q[i][0] / a - 0.5 * mod2(rows[i] + par) - ox;
+          const dx = (gx - Math.round(gx)) * a, dy = (Q[i][1] / h - oy - rows[i]) * h;
+          e += dx * dx + dy * dy;
+        }
+        if (!best || e < best.e) best = { e, par, ox, oy };
+      }
+      return best;
+    };
+    const full = (tilt, a, h) => {
+      const q = quick(tilt, a, h);
+      const used = new Set(), node = new Array(n);
+      let moved = 0, e2 = 0;
+      const key = (r, k) => (r + 4096) * 16384 + (k + 8192);
+      for (const i of order) {
+        const gy = Q[i][1] / h - q.oy, r0 = Math.round(gy);
+        let bn = null, bd = Infinity;
+        for (let rad = 2; !bn && rad <= 32; rad *= 2) {
+          for (let r = r0 - rad; r <= r0 + rad; r++) {
+            const gx = Q[i][0] / a - 0.5 * mod2(r + q.par) - q.ox, k0 = Math.round(gx);
+            for (let k = k0 - rad; k <= k0 + rad; k++) {
+              if (used.has(key(r, k))) continue;
+              const d = ((k - gx) * a) ** 2 + ((r - gy) * h) ** 2;
+              if (d < bd) { bd = d; bn = [r, k]; }
+            }
+          }
+        }
+        used.add(key(bn[0], bn[1])); node[i] = bn; e2 += bd;
+        if (bn[0] !== r0 || bn[1] !== Math.round(Q[i][0] / a - 0.5 * mod2(r0 + q.par) - q.ox)) moved++;
+      }
+      const span = new Map();
+      for (const [r, k] of node) {
+        const sp = span.get(r) || [k, k, 0];
+        sp[0] = Math.min(sp[0], k); sp[1] = Math.max(sp[1], k); sp[2]++;
+        span.set(r, sp);
+      }
+      let holes = 0, slots = 0;
+      for (const sp of span.values()) { slots += sp[1] - sp[0] + 1; holes += sp[1] - sp[0] + 1 - sp[2]; }
+      // Satırlar çoğunlukla ekran yatayına yakındır: eşit uyumda az eğimli kafes seçilir
+      const score = e2 / n / (a * a) + 0.35 * (holes / slots) + 0.25 * (moved / n)
+        + 0.02 * Math.abs(Math.log(h / (a * 0.866))) + 0.08 * Math.abs(tilt) / (Math.PI / 6);
+      return { score, node, par: q.par, a, h, tilt, ox: q.ox, oy: q.oy };
+    };
+    /*
+     * Gevşetme: tek, katı bir kafes büyük haritadaki yerel sapmalara uymaz (az okunan satır
+     * komşusuna doğru kayar, ölçek satırdan satıra biraz değişir). Her satırın gerçek
+     * doğrusu (y = c + m·x) ve satır içi adımı (x = p·k + q) o satıra atanmış taglardan
+     * çıkarılır; taglar bu yerel düğümlere yeniden atanır. Birkaç tur yeter.
+     */
+    const relax = (fit) => {
+      const c = Math.cos(-fit.tilt), s = Math.sin(-fit.tilt);
+      const R = P.map((p) => [c * p[0] - s * p[1], s * p[0] + c * p[1]]);
+      const { a, h, par, ox, oy } = fit;
+      const key = (r, k) => (r + 4096) * 16384 + (k + 8192);
+      for (let round = 0; round < 6; round++) {
+        const byRow = new Map();
+        fit.node.forEach(([r, k], i) => { if (!byRow.has(r)) byRow.set(r, []); byRow.get(r).push([k, i]); });
+        const model = new Map();
+        for (const [r, list] of byRow) {
+          const m = list.length;
+          let sk = 0, sx = 0, sy = 0;
+          for (const [k, i] of list) { sk += k; sx += R[i][0]; sy += R[i][1]; }
+          sk /= m; sx /= m; sy /= m;
+          let skk = 0, skx = 0, sxx = 0, sxy = 0;
+          for (const [k, i] of list) {
+            skk += (k - sk) ** 2; skx += (k - sk) * (R[i][0] - sx);
+            sxx += (R[i][0] - sx) ** 2; sxy += (R[i][0] - sx) * (R[i][1] - sy);
+          }
+          // adım ve eğim az tagla güvenilmez: genel kafes değerine doğru çekilir
+          const wgt = Math.max(0, Math.min(1, (m - 2) / 6));
+          const pch = skk > 0 ? wgt * (skx / skk) + (1 - wgt) * a : a;
+          const slope = sxx > 0 ? wgt * (sxy / sxx) : 0;
+          model.set(r, { p: pch, q: sx - pch * sk, c0: sy - slope * sx, m: slope });
+        }
+        const nodePos = (r, k) => {
+          const md = model.get(r);
+          if (md) { const x = md.p * k + md.q; return [x, md.c0 + md.m * x]; }
+          return [(k + 0.5 * mod2(r + par) + ox) * a, (r + oy) * h];
+        };
+        const used = new Set(), node = new Array(n);
+        let changed = 0;
+        for (const i of order) {
+          const [r0, k0] = fit.node[i];
+          let bn = null, bd = Infinity;
+          for (let r = r0 - 2; r <= r0 + 2; r++)
+            for (let k = k0 - 3; k <= k0 + 3; k++) {
+              if (used.has(key(r, k))) continue;
+              const q = nodePos(r, k);
+              const d = (q[0] - R[i][0]) ** 2 + (q[1] - R[i][1]) ** 2;
+              if (d < bd) { bd = d; bn = [r, k]; }
+            }
+          if (!bn) bn = [r0, k0];
+          used.add(key(bn[0], bn[1])); node[i] = bn;
+          if (bn[0] !== r0 || bn[1] !== k0) changed++;
+        }
+        fit.node = node;
+        if (!changed) break;
+      }
+      /*
+       * Kenar satırı içeri katlama. Bir ara satır yalnızca komşu satırın üstünden geçen
+       * okuyucularla okunduysa, veride o satırın komşunun hangi yanında olduğu bilgisi yoktur;
+       * taglar komşu satırla aynı hizada görünür ve dolu düğümlerden rastgele bir yana itilir.
+       * En dış satırdaki bir tag komşu satırın doğrusuna yarım satırdan yakınsa (ayrı satır
+       * olduğuna dair dikey kanıt yok) ve iki satır içerideki eş düğümü boşsa oraya alınır.
+       */
+      for (const dir of [-1, 1]) {
+        const rs = fit.node.map((p) => p[0]);
+        const edge = dir < 0 ? Math.min(...rs) : Math.max(...rs);
+        const adj = edge - dir, target = edge - 2 * dir;
+        const adjIdx = [];
+        fit.node.forEach(([r], i) => { if (r === adj) adjIdx.push(i); });
+        if (adjIdx.length < 2) continue;
+        let sx = 0, sy = 0;
+        for (const i of adjIdx) { sx += R[i][0]; sy += R[i][1]; }
+        sx /= adjIdx.length; sy /= adjIdx.length;
+        let sxx = 0, sxy = 0;
+        for (const i of adjIdx) { sxx += (R[i][0] - sx) ** 2; sxy += (R[i][0] - sx) * (R[i][1] - sy); }
+        const m = sxx > 0 && adjIdx.length >= 4 ? sxy / sxx : 0;
+        const taken = new Set(fit.node.map(([r, k]) => key(r, k)));
+        fit.node.forEach(([r, k], i) => {
+          if (r !== edge) return;
+          const dy = Math.abs(R[i][1] - (sy + m * (R[i][0] - sx)));
+          if (dy < 0.5 * h && !taken.has(key(target, k))) {
+            taken.delete(key(r, k)); taken.add(key(target, k));
+            fit.node[i] = [target, k];
+          }
+        });
+      }
+    };
+
+    // Altıgen kafesin üç ekseni 60° arayla: ±30° eğim her yönü kapsar
+    const cand = [];
+    for (let d = -30; d <= 30; d += 1.5) {
+      const tilt = d * Math.PI / 180;
+      for (const a of pitches) for (const k of squash) {
+        const h = a * 0.866 * k;
+        cand.push([quick(tilt, a, h).e / n / (a * a) + 0.002 * Math.abs(d) / 30, tilt, a, h]);
+      }
+    }
+    cand.sort((p, q) => p[0] - q[0]);
+    let best = null;
+    for (const [, tilt, a, h] of cand.slice(0, 40)) {
+      const f = full(tilt, a, h);
+      if (!best || f.score < best.score) best = f;
+    }
+    relax(best);
+    return best;
+  }
+
+  function toHex(tags, angle, opts) {
+    opts = opts || {};
+    if (!tags.length) return { cells: [], rows: 0, cols: 0, halfCols: 0, hex: true };
+    const c0 = Math.cos(angle || 0), s0 = Math.sin(angle || 0);
+    const mod2 = (v) => ((v % 2) + 2) % 2;
+    const parts = [...new Set(tags.map((t) => t.part || 1))].sort((a, b) => a - b);
+    const cells = new Array(tags.length);
+    let hxOff = 0, rowsMax = 0, colsMax = 0, pitch = 0;
+    for (const part of parts) {
+      const idx = tags.map((t, i) => i).filter((i) => (tags[i].part || 1) === part);
+      const sub = idx.map((i) => tags[i]);
+      const P = sub.map((t) => [c0 * t.x - s0 * t.y, s0 * t.x + c0 * t.y]);
+      const fit = hexFit(sub, P, opts);
+      if (!pitch && fit.a) pitch = fit.a;
+      const rMin = Math.min(...fit.node.map((p) => p[0])), rMax = Math.max(...fit.node.map((p) => p[0]));
+      const hx = fit.node.map(([r, k]) => 2 * k + mod2(r + fit.par));
+      const hMin = Math.min(...hx), hMax = Math.max(...hx);
+      const local = sub.map((t, j) => ({ ...t, row: fit.node[j][0] - rMin + 1, hx: hx[j] - hMin + hxOff }));
+      for (let r = 1; r <= rMax - rMin + 1; r++) {
+        const rowCells = local.filter((cl) => cl.row === r).sort((a, b) => a.hx - b.hx);
+        rowCells.forEach((cl, k) => { cl.col = k + 1; });
+        colsMax = Math.max(colsMax, rowCells.length);
+      }
+      local.forEach((cl, j) => { cells[idx[j]] = cl; });
+      rowsMax = Math.max(rowsMax, rMax - rMin + 1);
+      hxOff += hMax - hMin + 2 + 3;   // parçalar arası boşluk
+    }
+    return { cells, rows: rowsMax, cols: colsMax, halfCols: hxOff - 3, hex: true, pitch };
+  }
+
+  return { LAYOUTS, CORNERS, toGrid, toHex, _jointRefine: jointRefine, gridDim, isGridLayout, isCornerLayout, layoutCells, readerOffsets, parseFrameLine, parseStatusLine, buildMap, _refine: refine, _prepareFrames: prepareFrames };
 });
