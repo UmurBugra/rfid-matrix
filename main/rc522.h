@@ -49,3 +49,19 @@ void rc522_antenna(rc522_t *dev, bool on);
 // Okunan her tag HALT durumuna alınır; tekrar okumak için anteni kapatıp açın.
 // Okunan tag sayısını döner (0..max).
 int rc522_scan(rc522_t *dev, rc522_tag_t *tags, int max);
+
+// --- Tag belleği (MIFARE Ultralight / NTAG21x, 7 baytlık UID'li taglar) ---
+// Aşağıdakiler çağrılmadan önce anten açılmış olmalıdır.
+
+// Alandaki taglardan UID'si verileni uyandırıp seçer; diğerlerini susturur.
+esp_err_t rc522_select_uid(rc522_t *dev, const uint8_t *uid, uint8_t uid_len);
+
+// GET_VERSION (8 bayt). Desteklemeyen tag cevap vermez ve seçimi düşer;
+// hata dönerse tagı rc522_select_uid ile yeniden seçin.
+esp_err_t rc522_ul_version(rc522_t *dev, uint8_t out[8]);
+
+// READ: page'den başlayarak 4 sayfa (16 bayt). Belleğin sonunda başa sarar.
+esp_err_t rc522_ul_read(rc522_t *dev, uint8_t page, uint8_t out[16]);
+
+// WRITE: tek sayfa (4 bayt). Tag kabul etmezse ESP_ERR_INVALID_RESPONSE döner.
+esp_err_t rc522_ul_write(rc522_t *dev, uint8_t page, const uint8_t data[4]);

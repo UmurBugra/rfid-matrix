@@ -38,10 +38,16 @@
 // --- ISO 14443A kart komutları ---
 #define PICC_REQA         0x26
 #define PICC_HLTA         0x50
+#define PICC_WUPA         0x52
+#define PICC_UL_READ      0x30
+#define PICC_UL_WRITE     0xA2
+#define PICC_UL_VERSION   0x60
 
 // Kart cevap zaman aşımı: 25 us tik x 40 = 1 ms
 // (REQA/SELECT cevapları ~0.1 ms içinde gelir)
 #define TIMER_RELOAD      40
+// Bellek komutları: tag EEPROM'a yazarken cevap birkaç ms gecikir (10 ms)
+#define TIMER_RELOAD_MEM  400
 
 static void spi_xfer(rc522_t *d, spi_transaction_t *t)
 {
@@ -407,4 +413,115 @@ int rc522_scan(rc522_t *d, rc522_tag_t *tags, int max)
         halt(d);                           // bu tag susar, sıradaki cevap verir
     }
     return count;
+}
+
+// ---------------------------------------------------------------------
+// Tag belleği (MIFARE Ultralight / NTAG21x)
+// ---------------------------------------------------------------------
+
+static void set_timeout(rc522_t *d, uint16_t ticks)
+{
+    reg_write(d, REG_T_RELOAD_H, (uint8_t)(ticks >> 8));
+    reg_write(d, REG_T_RELOAD_L, (uint8_t)(ticks & 0xFF));
+}
+
+esp_err_t rc522_select_uid(rc522_t *d, const uint8_t *uid, uint8_t uid_len)
+{
+    reg_clear_bits(d, REG_COLL, 0x80);
+    for (int attempt = 0; attempt < 8; attempt++) {
+        // İlk turda susturulmuş taglar da uyansın; sonrakilerde yalnızca
+        // henüz susturulmamış olanlar cevap versin.
+        uint8_t cmd = attempt == 0 ? PICC_WUPA : PICC_REQA;
+        uint8_t atqa[2];
+        uint8_t n = sizeof(atqa);
+        esp_err_t e = transceive(d, &cmd, 1, atqa, &n, 7, 0, NULL);
+        if (e == ESP_ERR_NOT_FOUND || e == ESP_ERR_TIMEOUT) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+            continue;
+        }
+        rc522_tag_t t;
+        if (select_one(d, &t) != ESP_OK) {
+            continue;
+        }
+        if (t.uid_len == uid_len && memcmp(t.uid, uid, uid_len) == 0) {
+            return ESP_OK;
+        }
+        halt(d);
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
+// Komutu CRC ekleyerek gönderir, CRC'li cevabı doğrular (rx_len: CRC dahil).
+static esp_err_t mem_cmd(rc522_t *d, uint8_t *tx, uint8_t tx_len, uint8_t *rx, uint8_t rx_len)
+{
+    esp_err_t e = calc_crc(d, tx, tx_len, &tx[tx_len]);
+    if (e != ESP_OK) {
+        return e;
+    }
+    uint8_t n = rx_len;
+    set_timeout(d, TIMER_RELOAD_MEM);
+    e = transceive(d, tx, tx_len + 2, rx, &n, 0, 0, NULL);
+    set_timeout(d, TIMER_RELOAD);
+    if (e != ESP_OK) {
+        return e;
+    }
+    if (n != rx_len) {
+        return ESP_ERR_INVALID_RESPONSE;      // 4 bitlik NAK ya da eksik cevap
+    }
+    uint8_t crc[2];
+    e = calc_crc(d, rx, rx_len - 2, crc);
+    if (e != ESP_OK) {
+        return e;
+    }
+    if (crc[0] != rx[rx_len - 2] || crc[1] != rx[rx_len - 1]) {
+        return ESP_ERR_INVALID_CRC;
+    }
+    return ESP_OK;
+}
+
+esp_err_t rc522_ul_version(rc522_t *d, uint8_t out[8])
+{
+    uint8_t tx[3] = { PICC_UL_VERSION };
+    uint8_t rx[10];
+    esp_err_t e = mem_cmd(d, tx, 1, rx, sizeof(rx));
+    if (e == ESP_OK) {
+        memcpy(out, rx, 8);
+    }
+    return e;
+}
+
+esp_err_t rc522_ul_read(rc522_t *d, uint8_t page, uint8_t out[16])
+{
+    uint8_t tx[4] = { PICC_UL_READ, page };
+    uint8_t rx[18];
+    esp_err_t e = mem_cmd(d, tx, 2, rx, sizeof(rx));
+    if (e == ESP_OK) {
+        memcpy(out, rx, 16);
+    }
+    return e;
+}
+
+esp_err_t rc522_ul_write(rc522_t *d, uint8_t page, const uint8_t data[4])
+{
+    uint8_t tx[8] = { PICC_UL_WRITE, page, data[0], data[1], data[2], data[3] };
+    esp_err_t e = calc_crc(d, tx, 6, &tx[6]);
+    if (e != ESP_OK) {
+        return e;
+    }
+    uint8_t ack = 0;
+    uint8_t n = 1;
+    uint8_t bits = 0;
+    set_timeout(d, TIMER_RELOAD_MEM);
+    e = transceive(d, tx, sizeof(tx), &ack, &n, 0, 0, &bits);
+    set_timeout(d, TIMER_RELOAD);
+    if (e != ESP_OK) {
+        return e;
+    }
+    // Tag 4 bitlik ACK (0xA) ile cevap verir; başka değer NAK'tır.
+    if (n != 1 || bits != 4 || (ack & 0x0F) != 0x0A) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
 }

@@ -44,9 +44,12 @@
   .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; }
   .stats div { display: flex; justify-content: space-between; }
   .stats span:last-child { font-weight: 600; font-variant-numeric: tabular-nums; }
-  #mapWrap { position: relative; height: calc(100vh - 140px); min-height: 420px; padding: 0; overflow: hidden; }
-  #map { width: 100%; height: 100%; display: block; }
-  #mapTools { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; }
+  #mapWrap { position: relative; height: calc(100vh - 140px); min-height: 420px; padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+  #map { width: 100%; flex: 1; min-height: 0; display: block; }
+  #mapTools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  #mapTools button { white-space: nowrap; }
+  #mapTools button.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  #map.moving { cursor: grab; }
   #tip { position: absolute; pointer-events: none; background: var(--text); color: var(--bg); padding: 5px 8px; border-radius: 6px; font-size: 12px; display: none; white-space: nowrap; }
   #summary { color: var(--muted); }
   #summary .warn { color: var(--warn); }
@@ -58,6 +61,23 @@
   td.mono { font-family: ui-monospace, Consolas, monospace; }
   details summary { cursor: pointer; color: var(--muted); }
   .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+  #memTable tr.sys td { color: var(--muted); }
+  #memStatus, #jobStatus { font-size: 13px; min-height: 20px; margin-top: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 6px; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+  .legend .sw { margin-left: 0; }
+  .step { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .step > b { width: 110px; flex: none; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; }
+  .chip { padding: 3px 9px 3px 7px; border-radius: 999px; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
+  .chip i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .chip.on { border-color: var(--text); background: var(--bg); font-weight: 600; }
+  .chip small { color: var(--muted); font-weight: 400; }
+  .step > span { color: var(--muted); }
+  details.adv { margin: 0 0 4px 118px; font-size: 12px; }
+  #memStatus.ok { color: var(--ok); }
+  #memStatus.bad { color: var(--bad); }
+  #map { cursor: crosshair; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 8px; }
 </style>
 </head>
 <body>
@@ -123,23 +143,104 @@
 
   <div>
     <section id="mapWrap">
-      <canvas id="map"></canvas>
       <div id="mapTools">
         <button id="rotL" title="Sola döndür">⟲ 15°</button>
         <button id="rotR" title="Sağa döndür">⟳ 15°</button>
         <button id="rot0" title="Sıfırla">Sıfırla</button>
+        <select id="regionTpl" title="Bölge şablonu" style="width:auto">
+          <option value="auto">Şablon: otomatik</option>
+          <option value="on">Şablon: ön (A, K, Bowel)</option>
+          <option value="sirt">Şablon: sırt (P)</option>
+        </select>
+        <button id="regionRun" class="primary" disabled title="Şablonu bu haritaya oturtur ve her tagın bölgesini belirler">Bölgeleri belirle</button>
+        <button id="regionClear" style="display:none" title="Bölgeleri haritadan kaldırır">Bölgeleri kaldır</button>
+        <button id="moveMode" title="Açıkken: bir tagı sürükleyip boş bir yere ya da başka bir tagın üzerine (yer değiştirme) bırakın">Tag taşı</button>
+        <button id="moveUndo" style="display:none" title="Elle taşınan tagları hesaplanan yerlerine geri alır">Taşımaları geri al</button>
         <select id="gridMode" title="Tagların dizilişi">
           <option value="hex">Petek dizilim</option>
           <option value="rect">Dikdörtgen ızgara</option>
         </select>
       </div>
+      <canvas id="map"></canvas>
       <div id="tip"></div>
     </section>
     <section>
       <div id="summary">Henüz harita yok. ESP32'ye bağlanıp taramayı başlatın ya da Demo ile deneyin.</div>
       <details style="margin-top:10px">
         <summary>Tag listesi</summary>
-        <table><thead><tr><th>No</th><th>UID</th><th>Satır</th><th>Sütun</th><th>Okuma</th></tr></thead><tbody id="tagTable"></tbody></table>
+        <table><thead><tr><th>No</th><th>UID</th><th>Bölge</th><th>Satır</th><th>Sütun</th><th>Okuma</th></tr></thead><tbody id="tagTable"></tbody></table>
+      </details>
+    </section>
+    <section>
+      <h2>Taglara veri yaz (haritadan)</h2>
+      <div class="legend">
+        <span><span class="sw" style="background:var(--tag)"></span>işlem yok</span>
+        <span><span class="sw" style="background:#a855f7"></span>yazılacak</span>
+        <span><span class="sw" style="background:#ec4899"></span>silinecek</span>
+        <span><span class="sw" style="background:var(--ok)"></span>yazıldı</span>
+        <span><span class="sw" style="background:var(--bad)"></span>yazılamadı</span>
+      </div>
+      <div class="step">
+        <b>1. Seç</b>
+        <span id="jobSel">Haritada taglara tıklayın ya da sürükleyip kutu çizin.</span>
+        <button id="jobClearSel" disabled>Seçimi bırak</button>
+      </div>
+      <div class="step" id="regionRow" style="display:none">
+        <b>Bölgeyle seç</b>
+        <div id="regionChips" class="chips"></div>
+      </div>
+      <div class="step" id="regionMoveRow" style="display:none">
+        <b>Bölgeyi düzelt</b>
+        <select id="regionMove" style="width:auto" disabled><option value="">Seçili tagları şu bölgeye al…</option></select>
+        <span>Şablon yaklaşıktır; yanlış bölgeye düşen tagları seçip buradan taşıyın.</span>
+      </div>
+      <div class="step">
+        <b>2. Ne yapılsın</b>
+        <input id="jobData" style="flex:1;min-width:160px;width:auto" placeholder="Yazılacak veri">
+        <button id="jobAssign" class="primary" disabled>Bu veriyi yaz</button>
+        <button id="jobErase" disabled title="Seçili tagların tüm verisi silinir">Sil</button>
+        <button id="jobUnassign" disabled title="Seçili taglardaki bekleyen işlemi kaldırır">Vazgeç</button>
+      </div>
+      <details class="adv">
+        <summary>Veri biçimi (sayfa, hex)</summary>
+        <div class="row" style="margin-top:8px">
+          <span style="color:var(--muted)">Başlangıç sayfası</span>
+          <input id="jobPage" type="number" min="4" value="4" style="width:70px">
+          <select id="jobMode" style="width:90px"><option value="text">Metin</option><option value="hex">Hex</option></select>
+        </div>
+      </details>
+      <p class="hint" id="jobPreview"></p>
+      <div class="step">
+        <b>3. Uygula</b>
+        <button id="jobStart" class="primary" disabled>Başlat</button>
+        <span id="jobStats"></span>
+      </div>
+      <p class="hint">Başlattıktan sonra tarayıcıyı işaretli tagların üzerine tutun. Okuyucu tagı gördükçe işlem yapılır ve doğrulanır: yazılan tag yeşile, silinen tag maviye döner.</p>
+      <div id="jobStatus"></div>
+    </section>
+
+    <section>
+      <details id="memBox">
+        <summary>Tek tag: okuyucunun altındaki tagı oku, yaz ya da sil</summary>
+        <p class="hint">Haritadan bağımsızdır. Tek bir okuyucuyu tagın üzerine tutun ve işlem bitene kadar oynatmayın.</p>
+        <div class="row" style="margin-top:8px">
+          <select id="memTag" style="width:auto;min-width:280px"><option value="">Okuyucularda tag yok</option></select>
+          <button id="memRead" disabled>Belleği oku</button>
+          <button id="memErase" disabled title="Tüm kullanıcı sayfalarına 00 yazar">Tüm veriyi sil</button>
+        </div>
+        <div class="row">
+          <span style="color:var(--muted)">Sayfa</span>
+          <input id="memPage" type="number" min="4" value="4" style="width:70px">
+          <select id="memMode" style="width:90px"><option value="text">Metin</option><option value="hex">Hex</option></select>
+          <input id="memData" style="flex:1;min-width:160px;width:auto" placeholder="Yazılacak veri">
+          <button id="memWrite" disabled>Bu taga yaz</button>
+        </div>
+        <p class="hint" id="memPreview"></p>
+        <div id="memStatus"></div>
+        <div id="memInfo" class="hint"></div>
+        <div id="memWrap" style="max-height:280px;overflow:auto;margin:8px 0;display:none">
+          <table><thead><tr><th>Sayfa</th><th>Hex</th><th>Metin</th><th></th></tr></thead><tbody id="memTable"></tbody></table>
+        </div>
       </details>
     </section>
     <section>
@@ -157,6 +258,7 @@
 </main>
 
 <script src="mapper.js"></script>
+<script src="regions.js"></script>
 <script src="sim.js"></script>
 <script src="app.js"></script>
 </body>
