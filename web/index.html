@@ -183,6 +183,7 @@
       <div class="step">
         <b>1. Seç</b>
         <span id="jobSel">Haritada taglara tıklayın ya da sürükleyip kutu çizin.</span>
+        <button id="jobSelAll" disabled title="Haritadaki tüm tagları seçer">Tümünü seç</button>
         <button id="jobClearSel" disabled>Seçimi bırak</button>
       </div>
       <div class="step" id="regionRow" style="display:none">
@@ -198,7 +199,7 @@
         <b>2. Ne yapılsın</b>
         <input id="jobData" style="flex:1;min-width:160px;width:auto" placeholder="Yazılacak veri">
         <button id="jobAssign" class="primary" disabled>Bu veriyi yaz</button>
-        <button id="jobErase" disabled title="Seçili tagların tüm verisi silinir">Sil</button>
+        <button id="jobErase" disabled title="Seçili tagların (bölge seçtiyseniz o bölgelerin) tüm verisi silinecek olarak işaretlenir">Seçilenleri sil</button>
         <button id="jobUnassign" disabled title="Seçili taglardaki bekleyen işlemi kaldırır">Vazgeç</button>
       </div>
       <details class="adv">

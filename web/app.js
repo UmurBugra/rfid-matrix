@@ -773,6 +773,8 @@ function regionButtons() {
   $('regionRun').textContent = reg.tpl ? 'Yeniden belirle' : 'Bölgeleri belirle';
   $('regionRun').className = reg.tpl ? '' : 'primary';
   $('regionClear').style.display = reg.tpl ? '' : 'none';
+  const cells = state.grid ? state.grid.cells.length : 0;
+  $('jobSelAll').disabled = !cells || job.sel.size === cells;
 }
 
 function regionUids(id) {
@@ -855,8 +857,9 @@ function jobRender() {
   const connected = !!(state.port && state.port.writable);
   const c = jobCounts();
   const n = job.sel.size;
-  $('jobSel').textContent = n ? `${n} tag seçili.` : 'Haritada taglara tıklayın ya da sürükleyip kutu çizin.';
+  $('jobSel').textContent = n ? `Seçili: ${selDescribe()}.` : 'Haritada taglara tıklayın ya da sürükleyip kutu çizin.';
   $('jobClearSel').disabled = !n;
+  $('jobSelAll').disabled = !state.grid || !state.grid.cells.length || n === state.grid.cells.length;
   $('regionMove').disabled = !n;
   reg.chipKey = '';
   regionChips();
@@ -896,6 +899,18 @@ function jobMark(make, message) {
 }
 
 $('jobClearSel').onclick = () => { job.sel.clear(); drawMap(); jobRender(); };
+$('jobSelAll').onclick = () => { for (const c of state.grid.cells) job.sel.add(c.uid); drawMap(); jobRender(); };
+
+// Seçimdeki tagların bölgelere göre dökümü: "A1, K2 bölgeleri (13 tag)"
+function selDescribe() {
+  const n = job.sel.size;
+  if (!reg.tpl) return `${n} tag`;
+  const full = reg.tpl.regions.filter((g) => { const u = regionUids(g.id); return u.length && u.every((x) => job.sel.has(x)); });
+  const covered = full.reduce((a, g) => a + regionUids(g.id).length, 0);
+  if (!full.length) return `${n} tag`;
+  const names = full.map((g) => g.id).join(', ') + (full.length > 1 ? ' bölgeleri' : ' bölgesi');
+  return covered === n ? `${names} (${n} tag)` : `${names} ve ${n - covered} tag daha (${n} tag)`;
+}
 
 $('jobAssign').onclick = () => {
   const inp = memInput('job');
@@ -906,7 +921,10 @@ $('jobAssign').onclick = () => {
   jobMark(() => ({ page: inp.first, hex, text }), (n) => `${n} tag "${text}" yazılacak olarak işaretlendi.`);
 };
 
-$('jobErase').onclick = () => jobMark(() => ({ erase: true }), (n) => `${n} tag silinecek olarak işaretlendi.`);
+$('jobErase').onclick = () => {
+  const what = selDescribe();
+  jobMark(() => ({ erase: true }), () => `${what} silinecek olarak işaretlendi.`);
+};
 
 $('jobUnassign').onclick = () => jobMark(() => null, (n) => `${n} tagdaki işlem kaldırıldı.`);
 
